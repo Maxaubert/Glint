@@ -108,7 +108,7 @@ fn save(s: &SettingsState, c: &Config) {
 pub fn open(ui: &EditorWindow) {
     let c = load();
     let s = ui.global::<SettingsState>();
-    s.set_hdr_capture(c.hdr_capture);
+    s.set_hdr_capture(c.hdr_color_correction);
     s.set_print_screen(c.print_screen);
     s.set_capture_sound(c.capture_sound);
     s.set_preview_seconds(c.preview_seconds as i32);
@@ -152,7 +152,7 @@ pub fn attach(ui: &EditorWindow, settings_only: bool) {
             let Some(ui) = weak.upgrade() else { return };
             let s = ui.global::<SettingsState>();
             let mut c = load();
-            c.hdr_capture = s.get_hdr_capture();
+            c.hdr_color_correction = s.get_hdr_capture();
             c.capture_sound = s.get_capture_sound();
             c.preview_seconds = s.get_preview_seconds().clamp(1, 60) as u32;
             c.save_format = s.get_save_format().to_string();

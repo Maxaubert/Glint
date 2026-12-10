@@ -1,11 +1,9 @@
 //! Screen capture for Glint.
 //!
-//! The whole virtual desktop is grabbed once, at hotkey time, with GDI `BitBlt` (fast, no yellow
-//! border, no GPU state kept). Measured 2026-11-12 on Windows 11 26300 with an HDR 4K screen: GDI
-//! already gives correct SDR colours for desktop content there (same pixels as the tone-mapped
-//! DXGI copy), in ~55 ms. Real HDR content (games, video) clips in GDI, so `hdr` re-grabs HDR
-//! monitors with DXGI Desktop Duplication in FP16 and tone-maps them. That costs ~200 ms (mostly
-//! creating the D3D device), so it is opt-in.
+//! SDR monitors are grabbed with GDI `BitBlt` (fast, no yellow border, no GPU state kept).
+//! HDR monitors are detected via `QueryDisplayConfig` (in `user32.dll`, zero DirectX DLLs loaded
+//! on SDR systems) and automatically captured in FP16 scRGB (via DXGI Desktop Duplication, or
+//! WGC FP16 under Wind / rotated displays), then adaptively tone-mapped to sRGB.
 
 pub mod gdi;
 pub mod hdr;
@@ -47,32 +45,112 @@ impl Frame {
 }
 
 /// Grabs every monitor. Needs a per-monitor-DPI-aware process.
-/// `hdr`: re-grab HDR monitors through DXGI and tone-map them (slower, better for HDR content).
-pub fn capture_desktop(hdr: bool) -> Result<Frame, String> {
+/// `hdr_correct`: automatically capture HDR monitors in FP16 scRGB and tone-map them to sRGB.
+pub fn capture_desktop(hdr_correct: bool) -> Result<Frame, String> {
     let monitors = monitors::enumerate();
     if monitors.is_empty() {
         return Err("no monitors found".into());
     }
     let vb = virtual_bounds(&monitors);
-    let mut image = gdi::capture(&vb)?;
     let mut notes = Vec::new();
-    match if hdr {
-        hdr::hdr_outputs()
+    let hdr_infos: Vec<hdr::DisplayHdrInfo> = monitors
+        .iter()
+        .map(|m| {
+            if hdr_correct {
+                hdr::display_hdr_info(&m.device)
+            } else {
+                hdr::DisplayHdrInfo::default()
+            }
+        })
+        .collect();
+    let any_hdr = hdr_infos.iter().any(|i| i.enabled);
+    if !any_hdr {
+        let image = gdi::capture(&vb)?;
+        return Ok(Frame {
+            image,
+            origin: (vb.x, vb.y),
+            monitors,
+            notes,
+        });
+    }
+
+    let all_hdr = hdr_infos.iter().all(|i| i.enabled);
+    let mut image = if all_hdr {
+        Image::new(vb.w as u32, vb.h as u32)
     } else {
-        Ok(Vec::new())
-    } {
-        Ok(outs) => {
-            for out in outs {
-                match hdr::capture_output(&out) {
-                    Ok(img) => image.blit(&img, out.rect.x - vb.x, out.rect.y - vb.y),
-                    Err(e) => notes.push(format!(
-                        "HDR capture of {} failed, kept GDI copy: {e}",
-                        out.device
-                    )),
+        gdi::capture(&vb)?
+    };
+    let dxgi_outs = match hdr::hdr_outputs() {
+        Ok(outs) => outs,
+        Err(e) => {
+            notes.push(format!("HDR output enumeration failed: {e}"));
+            Vec::new()
+        }
+    };
+    for (m, info) in monitors.iter().zip(&hdr_infos) {
+        if !info.enabled {
+            continue;
+        }
+        let captured = dxgi_outs
+            .iter()
+            .find(|o| o.device == m.device)
+            .map(hdr::capture_output)
+            .unwrap_or_else(|| Err("no matching DXGI HDR output".into()))
+            .or_else(|e1| {
+                // Rotated HDR monitors or DXGI access errors fall back to WGC FP16.
+                wgc::capture_monitor(&m.rect, Some(info.sdr_white_level))
+                    .map_err(|e2| format!("DXGI: {e1}; WGC: {e2}"))
+            });
+        match captured {
+            Ok(img) => image.blit(&img, m.rect.x - vb.x, m.rect.y - vb.y),
+            Err(e) => {
+                notes.push(format!(
+                    "HDR capture of {} failed, falling back to GDI: {e}",
+                    m.device
+                ));
+                if all_hdr {
+                    if let Ok(gdi_img) = gdi::capture(&m.rect) {
+                        image.blit(&gdi_img, m.rect.x - vb.x, m.rect.y - vb.y);
+                    }
                 }
             }
         }
-        Err(e) => notes.push(format!("HDR check failed: {e}")),
+    }
+    Ok(Frame {
+        image,
+        origin: (vb.x, vb.y),
+        monitors,
+        notes,
+    })
+}
+
+/// Grabs every monitor via Windows.Graphics.Capture (used when Wind is running so capture sees
+/// the unzoomed desktop without blinking). HDR monitors capture in FP16 scRGB when `hdr_correct`
+/// is true.
+pub fn capture_desktop_wgc(hdr_correct: bool) -> Result<Frame, String> {
+    let monitors = monitors::enumerate();
+    if monitors.is_empty() {
+        return Err("no monitors found".into());
+    }
+    let vb = virtual_bounds(&monitors);
+    let mut image = Image::new(vb.w as u32, vb.h as u32);
+    let mut notes = Vec::new();
+    for m in &monitors {
+        let hdr_white = if hdr_correct {
+            let info = hdr::display_hdr_info(&m.device);
+            info.enabled.then_some(info.sdr_white_level)
+        } else {
+            None
+        };
+        let img = wgc::capture_monitor(&m.rect, hdr_white)?;
+        if hdr_white.is_some() {
+            notes.push(format!(
+                "HDR colour-corrected {} via WGC FP16 (white={})",
+                m.device,
+                hdr_white.unwrap_or(1000)
+            ));
+        }
+        image.blit(&img, m.rect.x - vb.x, m.rect.y - vb.y);
     }
     Ok(Frame {
         image,

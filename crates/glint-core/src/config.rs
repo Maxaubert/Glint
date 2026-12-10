@@ -14,9 +14,9 @@ pub struct Config {
     /// Use the Print Screen key for a region snip. Glint turns off the Windows setting
     /// that gives Print Screen to the Snipping Tool only after you agree in the tray menu.
     pub print_screen: bool,
-    /// Re-capture HDR monitors through DXGI and tone-map them. Better colours for HDR games and
-    /// video, about 200 ms slower. Desktop content looks right without it.
-    pub hdr_capture: bool,
+    /// Automatically capture HDR displays in FP16 scRGB and tone-map them to sRGB so
+    /// screenshots are not washed out. No extra work on SDR displays.
+    pub hdr_color_correction: bool,
     /// Snip as soon as the mouse is released (default). False: adjust the box, then Enter or a double-click.
     pub capture_on_release: bool,
     /// Play a short shutter sound when a snip is taken.
@@ -34,7 +34,7 @@ impl Default for Config {
             save_dir: None,
             preview_seconds: 6,
             print_screen: false,
-            hdr_capture: false,
+            hdr_color_correction: true,
             capture_on_release: true,
             capture_sound: true,
             save_format: "png".into(),
@@ -194,9 +194,12 @@ mod tests {
 
     #[test]
     fn partial_file_keeps_defaults() {
-        let c: Config =
-            toml::from_str("preview_seconds = 3\n[hotkeys]\nregion = \"PrintScreen\"\n").unwrap();
+        let c: Config = toml::from_str(
+            "preview_seconds = 3\nhdr_capture = false\n[hotkeys]\nregion = \"PrintScreen\"\n",
+        )
+        .unwrap();
         assert_eq!(c.preview_seconds, 3);
+        assert!(c.hdr_color_correction);
         assert_eq!(c.hotkeys.region, "PrintScreen");
         assert_eq!(c.hotkeys.fullscreen, "");
     }

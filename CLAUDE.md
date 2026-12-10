@@ -5,7 +5,7 @@ Research (feature ideas, stack, capture APIs): `C:\Users\Admin\Documents\Claude\
 
 ## Layout
 - `crates/glint-core`: geometry, Image, PNG/DIB codecs, clipboard, config.toml, naming, registry settings (`system`).
-- `crates/glint-capture`: GDI capture (default), DXGI FP16 HDR tone map (opt-in `hdr_capture`), monitors.
+- `crates/glint-capture`: GDI capture (SDR), automatic FP16 scRGB capture (DXGI / WGC under Wind) with adaptive PQ HDR tone mapping (`hdr_color_correction`), monitors.
 - `crates/glint`: background daemon, plain Win32/GDI on purpose (idle RAM ~1.9 MB). Overlay, preview card.
   No tray icon (owner, 2026-11-12): a Start menu launch opens Settings; notices are message boxes.
 - `crates/glint-editor`: Slint 1.18 (software renderer) + tiny-skia; model/editor/render are UI-free and unit-tested.

@@ -314,42 +314,37 @@ pub fn run_command(cmd: Command) {
         Ok(glint_capture::synthetic_desktop())
     } else {
         // While Wind magnifies, GDI and DXGI see the zoomed screen. Windows.Graphics.Capture sees
-        // the real desktop (like the Snipping Tool), so with Wind running each monitor is taken
-        // that way and pasted over the normal capture: no blink. If that fails, Wind's capture
-        // blink is the fallback (wind.rs).
-        let mut f = glint_capture::capture_desktop(c.hdr_capture);
+        // the real desktop (like the Snipping Tool), and supports FP16 scRGB for HDR monitors with
+        // no visible blink. If WGC fails, fall back to normal capture + Wind's capture blink.
         if crate::wind::running() {
-            if let Ok(frame) = f.as_mut() {
-                let (ox, oy) = frame.origin;
-                let tw = std::time::Instant::now();
-                let mons = glint_capture::monitors::enumerate();
-                let mut failed = false;
-                for m in &mons {
-                    match glint_capture::wgc::capture_monitor(&m.rect) {
-                        Ok(img) => frame.image.blit(&img, m.rect.x - ox, m.rect.y - oy),
-                        Err(e) => {
-                            log::line(&format!("graphics capture failed: {e}"));
-                            failed = true;
-                        }
-                    }
-                }
-                if failed {
-                    let (mw, mh) = mons.iter().fold((1, 1), |(w, h), m| {
-                        (w.max(m.rect.w as u32), h.max(m.rect.h as u32))
-                    });
-                    if let Some(wf) = crate::wind::grab(mw, mh) {
-                        frame.image.blit(&wf.image, wf.x - ox, wf.y - oy);
-                        log::line("captured under Wind zoom with a capture blink");
-                    }
-                } else {
+            let tw = std::time::Instant::now();
+            match glint_capture::capture_desktop_wgc(c.hdr_color_correction) {
+                Ok(frame) => {
                     log::line(&format!(
                         "captured under Wind with graphics capture in {} ms",
                         tw.elapsed().as_millis()
                     ));
+                    Ok(frame)
+                }
+                Err(e) => {
+                    log::line(&format!("graphics capture failed: {e}"));
+                    let mut f = glint_capture::capture_desktop(c.hdr_color_correction);
+                    if let Ok(frame) = f.as_mut() {
+                        let (ox, oy) = frame.origin;
+                        let (mw, mh) = frame.monitors.iter().fold((1, 1), |(w, h), m| {
+                            (w.max(m.rect.w as u32), h.max(m.rect.h as u32))
+                        });
+                        if let Some(wf) = crate::wind::grab(mw, mh) {
+                            frame.image.blit(&wf.image, wf.x - ox, wf.y - oy);
+                            log::line("captured under Wind zoom with a capture blink");
+                        }
+                    }
+                    f
                 }
             }
+        } else {
+            glint_capture::capture_desktop(c.hdr_color_correction)
         }
-        f
     };
     let frame = match frame {
         Ok(f) => f,
