@@ -69,7 +69,7 @@ Open **Settings** from the gear in the editor or from Glint in the Start menu. I
 preview_seconds = 6          # how long the preview card stays
 save_dir = 'D:\Screenshots'   # default: Pictures\Glint
 capture_on_release = true    # snip when you let go; false = adjust the box, then Enter
-hdr_capture = false          # re-capture HDR screens with tone mapping (for HDR games and video)
+hdr_color_correction = true  # automatically tone-map HDR displays so colours are not washed out
 
 [hotkeys]
 region = "Win+Shift+S"   # Glint takes this from the Windows Snipping Tool
@@ -89,7 +89,7 @@ makensis /DVERSION=0.1.0 installer\glint.nsi   # dist\Glint-Setup-x64-0.1.0.exe
 | Crate | Role |
 |---|---|
 | `glint-core` | Geometry, images, PNG and DIB codecs, clipboard, config |
-| `glint-capture` | GDI screen capture, optional DXGI HDR tone mapping, monitor layout |
+| `glint-capture` | GDI, DXGI and WGC screen capture, automatic HDR tone mapping, monitor layout |
 | `glint` | The background daemon: hotkeys, overlay, preview card (plain Win32, no UI toolkit, no tray icon) |
 | `glint-editor` | The editor (Slint UI, tiny-skia drawing) |
 

@@ -16,6 +16,7 @@ use windows::Graphics::DirectX::DirectXPixelFormat;
 use windows::Win32::Foundation::{HMODULE, POINT};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE, D3D_DRIVER_TYPE_HARDWARE};
 use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R16G16B16A16_FLOAT;
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
 use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
 use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
@@ -85,7 +86,9 @@ fn winrt_device(d: &ID3D11Device) -> Result<IDirect3DDevice, String> {
 }
 
 /// Captures the monitor that holds `rect`'s centre, without the cursor. Physical pixels.
-pub fn capture_monitor(rect: &Rect) -> Result<Image, String> {
+/// When `hdr_white_level` is `Some(white)` (1000 = 80 nits), captures FP16 scRGB and tone-maps
+/// it to sRGB so HDR displays are not washed out.
+pub fn capture_monitor(rect: &Rect, hdr_white_level: Option<u32>) -> Result<Image, String> {
     let e = |e: windows::core::Error| e.to_string();
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
@@ -102,13 +105,13 @@ pub fn capture_monitor(rect: &Rect) -> Result<Image, String> {
         );
         let item: GraphicsCaptureItem = interop.CreateForMonitor(mon).map_err(e)?;
         let size = item.Size().map_err(e)?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-            &d3d,
-            DirectXPixelFormat::B8G8R8A8UIntNormalized,
-            1,
-            size,
-        )
-        .map_err(e)?;
+        let pixel_format = if hdr_white_level.is_some() {
+            DirectXPixelFormat::R16G16B16A16Float
+        } else {
+            DirectXPixelFormat::B8G8R8A8UIntNormalized
+        };
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&d3d, pixel_format, 1, size)
+            .map_err(e)?;
         let session = pool.CreateCaptureSession(&item).map_err(e)?;
         let _ = session.SetIsCursorCaptureEnabled(false);
         // No yellow capture border (allowed for a one-frame capture on Windows 11).
@@ -143,8 +146,13 @@ pub fn capture_monitor(rect: &Rect) -> Result<Image, String> {
         ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))
             .map_err(e)?;
         let (w, h) = (desc.Width, desc.Height);
-        let src = std::slice::from_raw_parts(map.pData as *const u8, (map.RowPitch * h) as usize);
-        let img = Image::from_bgra(w, h, src, map.RowPitch as usize, true);
+        let stride = map.RowPitch as usize;
+        let src = std::slice::from_raw_parts(map.pData as *const u8, stride * h as usize);
+        let img = if desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+            crate::hdr::tone_map_fp16(w, h, src, stride, hdr_white_level.unwrap_or(1000))
+        } else {
+            Image::from_bgra(w, h, src, stride, true)
+        };
         ctx.Unmap(&staging, 0);
         let _ = frame.Close();
         let _ = session.Close();

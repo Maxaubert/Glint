@@ -403,8 +403,8 @@ export component SettingsPanel inherits Rectangle {
                         }
                         Row {
                             icon: @image-url("icons/hdr.svg");
-                            title: "HDR capture";
-                            help: "Better colours on HDR screens (games, video), a little slower";
+                            title: "HDR colour correction";
+                            help: "Automatically tone-map HDR screens so screenshots are not washed out";
                             Toggle { y: 19px; on <=> SettingsState.hdr-capture; toggled => { SettingsState.changed(); } }
                         }
                         Row {
