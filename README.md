@@ -89,7 +89,7 @@ makensis /DVERSION=0.1.0 installer\glint.nsi   # dist\Glint-Setup-x64-0.1.0.exe
 | Crate | Role |
 |---|---|
 | `glint-core` | Geometry, images, PNG and DIB codecs, clipboard, config |
-| `glint-capture` | GDI, DXGI and WGC screen capture, automatic HDR tone mapping, monitor layout |
+| `glint-capture` | GDI, WGC and DXGI screen capture, automatic HDR tone mapping, monitor layout |
 | `glint` | The background daemon: hotkeys, overlay, preview card (plain Win32, no UI toolkit, no tray icon) |
 | `glint-editor` | The editor (Slint UI, tiny-skia drawing) |
 

@@ -9,6 +9,7 @@ use glint_capture::Frame;
 use glint_core::geom::{drag_handle, hit_handle, monitor_at, virtual_bounds};
 use glint_core::{Handle, Image, Monitor, Rect};
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_TRANSITIONS_FORCEDISABLED};
@@ -68,6 +69,22 @@ struct Overlay {
     /// Windows activates the next window in z-order, often another app (owner report, 2026-11-13).
     prev: Option<HWND>,
     done: Option<Outcome>,
+    /// What is on screen now, to repaint only what changes (see `damage`).
+    shown: Shown,
+    /// Paints during drags: count, total and slowest (for the log).
+    drag_paints: (u32, Duration, Duration),
+}
+
+/// The parts of the picture that can change, in window coordinates.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Shown {
+    sel: Option<Rect>,
+    handles: bool,
+    /// The size label.
+    label: Option<Rect>,
+    /// The monitor under the cursor: it holds the hint and sets the scale.
+    mon: Rect,
+    dpi: u32,
 }
 
 type DoneFn = Box<dyn FnOnce(Outcome)>;
@@ -157,7 +174,7 @@ pub fn show(
         );
     }
     STATE.with(|s| {
-        *s.borrow_mut() = Some(Overlay {
+        let mut o = Overlay {
             hwnd,
             frame,
             bright,
@@ -178,7 +195,17 @@ pub fn show(
             assert_ticks: ASSERT_TICKS,
             prev,
             done: None,
-        })
+            shown: Shown {
+                sel: None,
+                handles: false,
+                label: None,
+                mon: Rect::new(0, 0, 0, 0),
+                dpi: 96,
+            },
+            drag_paints: Default::default(),
+        };
+        o.shown = o.snapshot();
+        *s.borrow_mut() = Some(o);
     });
     ON_DONE.with(|d| *d.borrow_mut() = Some(Box::new(done)));
     unsafe {
@@ -230,9 +257,27 @@ impl Overlay {
         (x + self.vb.x, y + self.vb.y)
     }
 
-    fn invalidate(&self) {
-        unsafe {
-            let _ = InvalidateRect(Some(self.hwnd), None, false);
+    /// Asks for a repaint of what changed since the last call. A whole-screen repaint on every
+    /// mouse move (two 4K copies) made the selection trail the cursor (owner, 2026-12-11).
+    fn invalidate(&mut self) {
+        let now = self.snapshot();
+        for r in damage(&self.shown, &now) {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), Some(&gfx::win_rect(&r)), false);
+            }
+        }
+        self.shown = now;
+    }
+
+    fn snapshot(&self) -> Shown {
+        let dpi = self.dpi();
+        let target = self.target();
+        Shown {
+            sel: target.map(|t| local_rect(t, &self.vb)),
+            handles: !matches!(self.drag, Drag::New { .. }),
+            label: target.map(|t| self.size_label(&t, dpi).1),
+            mon: local_rect(self.monitor().rect, &self.vb),
+            dpi,
         }
     }
 
@@ -367,7 +412,40 @@ impl Overlay {
         }
     }
 
-    fn paint(&mut self, hdc: HDC) {
+    /// Redraws `update` (the window's update region) and copies it to the window.
+    fn paint(&mut self, hdc: HDC, update: HRGN) {
+        let t = Instant::now();
+        unsafe {
+            SelectClipRgn(self.back.dc, Some(update));
+        }
+        self.draw();
+        unsafe {
+            SelectClipRgn(self.back.dc, None);
+            // `hdc` is already clipped to the update region.
+            let _ = BitBlt(
+                hdc,
+                0,
+                0,
+                self.vb.w,
+                self.vb.h,
+                Some(self.back.dc),
+                0,
+                0,
+                SRCCOPY,
+            );
+        }
+        if !matches!(self.drag, Drag::None) {
+            let took = t.elapsed();
+            let (n, total, worst) = &mut self.drag_paints;
+            *n += 1;
+            *total += took;
+            *worst = (*worst).max(took);
+        }
+        self.back.dump("overlay-paint");
+    }
+
+    /// Draws the whole picture into the back buffer (GDI skips what is clipped away).
+    fn draw(&self) {
         let dc = self.back.dc;
         let (vx, vy) = (self.vb.x, self.vb.y);
         let local = |r: &Rect| r.translate(-vx, -vy);
@@ -405,13 +483,14 @@ impl Overlay {
             if !matches!(self.drag, Drag::New { .. }) {
                 self.paint_handles(&l, dpi);
             }
-            self.paint_size(&l, &t, dpi);
+            self.paint_size(&t, dpi);
         }
-        self.paint_hint(dpi);
-        unsafe {
-            let _ = BitBlt(hdc, 0, 0, self.vb.w, self.vb.h, Some(dc), 0, 0, SRCCOPY);
+        // The mouse icons blend straight into the pixels, past the clip, so the hint is only
+        // drawn when its whole band was just cleared (`damage` makes sure of that).
+        let band = hint_band(local_rect(self.monitor().rect, &self.vb), dpi);
+        if unsafe { RectVisible(dc, &gfx::win_rect(&band)) }.as_bool() {
+            self.paint_hint(dpi);
         }
-        self.back.dump("overlay-paint");
     }
 
     fn paint_handles(&self, l: &Rect, dpi: u32) {
@@ -438,30 +517,28 @@ impl Overlay {
         }
     }
 
-    fn pill(&self, text: &str, font: &Font, x: i32, y: i32, dpi: u32, clamp: &Rect) -> Rect {
-        let dc = self.back.dc;
-        let (tw, th) = gfx::text_size(dc, font, text);
-        let (padx, pady) = (px(8, dpi), px(4, dpi));
-        let mut r = Rect::new(x, y, tw + 2 * padx, th + 2 * pady);
-        r = r.nudge(0, 0, clamp);
-        gfx::round_rect(dc, &r, px(6, dpi), rgb(24, 24, 28), Some(rgb(60, 60, 70)));
-        gfx::text(dc, font, text, &r, rgb(240, 240, 245));
-        r
-    }
-
-    fn paint_size(&self, l: &Rect, t: &Rect, dpi: u32) {
+    /// The size label of the selection `t` and where it goes (window coordinates).
+    fn size_label(&self, t: &Rect, dpi: u32) -> (String, Rect) {
         let font = Font::ui(px(12, dpi));
         let label = format!("{} \u{00D7} {}", t.w, t.h);
+        let l = local_rect(*t, &self.vb);
         let mon = local_rect(self.monitor().rect, &self.vb);
         let gap = px(6, dpi);
-        let (_, th) = gfx::text_size(self.back.dc, &font, &label);
-        let h = th + px(8, dpi);
+        let (tw, th) = gfx::text_size(self.back.dc, &font, &label);
+        let (w, h) = (tw + 2 * px(8, dpi), th + 2 * px(4, dpi));
         let y = if l.y - gap - h >= mon.y {
             l.y - gap - h
         } else {
             l.y + gap
         };
-        self.pill(&label, &font, l.x, y, dpi, &mon);
+        (label, Rect::new(l.x, y, w, h).nudge(0, 0, &mon))
+    }
+
+    fn paint_size(&self, t: &Rect, dpi: u32) {
+        let dc = self.back.dc;
+        let (label, r) = self.size_label(t, dpi);
+        gfx::round_rect(dc, &r, px(6, dpi), rgb(24, 24, 28), Some(rgb(60, 60, 70)));
+        gfx::text(dc, &Font::ui(px(12, dpi)), &label, &r, rgb(240, 240, 245));
     }
 
     fn paint_hint(&self, dpi: u32) {
@@ -471,10 +548,12 @@ impl Overlay {
         // Several icons in one group mean "any of these".
         let keys = |names: &[&str]| Hint::Keys(names.iter().map(|s| s.to_string()).collect());
         let mut items: Vec<(Vec<Hint>, &str)> = Vec::new();
-        if self.sel.is_some() && !self.capture_on_release {
+        // `target`, like `Shown`: an empty selection is none.
+        let selected = self.target().is_some();
+        if selected && !self.capture_on_release {
             items.push((vec![keys(&["Enter"])], "Snip"));
             items.push((vec![Hint::Mouse(Left)], "Adjust with the handles"));
-        } else if self.sel.is_some() {
+        } else if selected {
             items.push((vec![Hint::Mouse(Left)], "Let go to snip"));
         } else {
             items.push((vec![Hint::Mouse(Left)], "Drag to snip"));
@@ -570,6 +649,71 @@ impl Overlay {
     }
 }
 
+/// The strip of a monitor that holds the hint.
+fn hint_band(mon: Rect, dpi: u32) -> Rect {
+    Rect::new(mon.x, mon.y + px(16, dpi) - 1, mon.w, px(32, dpi) + 2)
+}
+
+/// The rectangles to repaint to get from picture `old` to picture `new`.
+fn damage(old: &Shown, new: &Shown) -> Vec<Rect> {
+    let mut out = Vec::new();
+    if old == new {
+        return out;
+    }
+    // The bright area: only the strips that one selection has and the other has not.
+    match (old.sel, new.sel) {
+        (Some(a), Some(b)) => {
+            out.extend(outside(&a, &b));
+            out.extend(outside(&b, &a));
+        }
+        (a, b) => out.extend(a.into_iter().chain(b)),
+    }
+    // Borders and handles, when they moved or the handles came or went.
+    if old.sel != new.sel || old.handles != new.handles || old.dpi != new.dpi {
+        for s in [old, new] {
+            let Some(r) = s.sel else { continue };
+            // Half a handle (8) or the frame (2), whichever sticks out more, plus one.
+            let m = px(4, s.dpi).max(px(2, s.dpi)) + 2;
+            let (w, h) = (r.w + 2 * m, r.h + 2 * m);
+            out.push(Rect::new(r.x - m, r.y - m, w, 2 * m));
+            out.push(Rect::new(r.x - m, r.bottom() - m, w, 2 * m));
+            out.push(Rect::new(r.x - m, r.y - m, 2 * m, h));
+            out.push(Rect::new(r.right() - m, r.y - m, 2 * m, h));
+        }
+    }
+    if old.label != new.label || old.sel != new.sel {
+        out.extend(old.label.into_iter().chain(new.label));
+    }
+    // The hint changes its words when a selection appears, and moves with the cursor's monitor.
+    let (was, is) = (hint_band(old.mon, old.dpi), hint_band(new.mon, new.dpi));
+    if was != is {
+        out.push(was);
+        out.push(is);
+    } else if old.sel.is_some() != new.sel.is_some()
+        || out.iter().any(|r| r.intersect(&is).is_some())
+    {
+        out.push(is);
+    }
+    out.retain(|r| !r.is_empty());
+    out
+}
+
+/// The parts of `a` that `b` does not cover.
+fn outside(a: &Rect, b: &Rect) -> Vec<Rect> {
+    let Some(i) = a.intersect(b) else {
+        return vec![*a];
+    };
+    [
+        Rect::from_ltrb(a.x, a.y, a.right(), i.y),
+        Rect::from_ltrb(a.x, i.bottom(), a.right(), a.bottom()),
+        Rect::from_ltrb(a.x, i.y, i.x, i.bottom()),
+        Rect::from_ltrb(i.right(), i.y, a.right(), i.bottom()),
+    ]
+    .into_iter()
+    .filter(|r| !r.is_empty())
+    .collect()
+}
+
 /// One icon in the overlay hint.
 enum Hint {
     Mouse(gfx::MouseButton),
@@ -658,6 +802,14 @@ fn close_if_done() {
             }
             let _ = DestroyWindow(o.hwnd);
         }
+        let (n, total, worst) = o.drag_paints;
+        if n > 0 {
+            crate::log::line(&format!(
+                "drag: {n} paints, average {:.1} ms, slowest {:.1} ms",
+                total.as_secs_f64() * 1000.0 / n as f64,
+                worst.as_secs_f64() * 1000.0
+            ));
+        }
         drop(o); // frees the frozen frame and bitmaps
         done
     });
@@ -676,10 +828,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         let o = guard.as_mut().filter(|o| o.hwnd == hwnd)?;
         match msg {
             WM_PAINT => {
+                // The update region must be read before BeginPaint clears it.
+                let update = CreateRectRgn(0, 0, 0, 0);
+                GetUpdateRgn(hwnd, update, false);
                 let mut ps = PAINTSTRUCT::default();
                 let hdc = BeginPaint(hwnd, &mut ps);
-                o.paint(hdc);
+                o.paint(hdc, update);
                 let _ = EndPaint(hwnd, &ps);
+                let _ = DeleteObject(update.into());
                 Some(LRESULT(0))
             }
             WM_ERASEBKGND => Some(LRESULT(1)),
@@ -783,4 +939,124 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     });
     close_if_done();
     handled.unwrap_or_else(|| DefWindowProcW(hwnd, msg, wp, lp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An overlay with no window: only its bitmaps are drawn into.
+    fn overlay() -> Overlay {
+        let frame = glint_capture::synthetic_desktop();
+        let vb = virtual_bounds(&frame.monitors);
+        let m = frame.monitors[0].rect;
+        let mut o = Overlay {
+            hwnd: HWND::default(),
+            bright: Dib::from_image(&frame.image, 1.0).unwrap(),
+            dim: Dib::from_image(&frame.image, DIM).unwrap(),
+            back: Dib::new(vb.w, vb.h).unwrap(),
+            frame,
+            vb,
+            last: None,
+            sel: None,
+            drag: Drag::None,
+            moved: false,
+            cur: (m.x + 300, m.y + 300),
+            capture_on_release: false,
+            close_keys: vec!["Win".into(), "Shift".into(), "S".into()],
+            assert_ticks: 0,
+            prev: None,
+            done: None,
+            shown: Shown {
+                sel: None,
+                handles: false,
+                label: None,
+                mon: Rect::new(0, 0, 0, 0),
+                dpi: 96,
+            },
+            drag_paints: Default::default(),
+        };
+        o.shown = o.snapshot();
+        o
+    }
+
+    fn pixels(o: &Overlay) -> Vec<u8> {
+        let _ = unsafe { GdiFlush() };
+        o.back.pixels().to_vec()
+    }
+
+    /// Repainting only the damage must give the same picture as repainting everything.
+    #[test]
+    fn partial_repaint_equals_full_repaint() {
+        let mut o = overlay();
+        let m = o.frame.monitors[0].rect;
+        let at = |x: i32, y: i32, w: i32, h: i32| Some(Rect::new(m.x + x, m.y + y, w, h));
+        let new = Drag::New { ax: 0, ay: 0 };
+        let steps = [
+            (None, Drag::None),
+            (at(100, 200, 50, 40), new),
+            (at(100, 200, 400, 300), new),
+            (at(100, 200, 90, 60), new),
+            (at(500, 500, 200, 100), new),
+            // Over the hint at the top, and at the very corner (the label flips inside).
+            (at(200, 0, m.w - 400, 300), new),
+            (at(200, 30, m.w - 400, 300), new),
+            (at(0, 0, 3, 3), new),
+            (at(0, 0, m.w, m.h), new),
+            (at(300, 300, 200, 200), new),
+            (at(300, 300, 200, 200), Drag::None),
+            (at(301, 300, 200, 200), Drag::None),
+            // A handle dragged onto the opposite edge leaves an empty selection.
+            (at(301, 300, 0, 200), Drag::None),
+            (None, Drag::None),
+        ];
+        o.draw();
+        for (i, (sel, drag)) in steps.into_iter().enumerate() {
+            let before = pixels(&o);
+            (o.sel, o.drag) = (sel, drag);
+            let now = o.snapshot();
+            let rects = damage(&o.shown, &now);
+            o.shown = now;
+            // What a full repaint gives.
+            o.draw();
+            let full = pixels(&o);
+            // The same, starting from the old picture and clipped to the damage.
+            o.back.pixels_mut().copy_from_slice(&before);
+            unsafe {
+                let rgn = CreateRectRgn(0, 0, 0, 0);
+                for r in &rects {
+                    let one = CreateRectRgn(r.x, r.y, r.right(), r.bottom());
+                    CombineRgn(Some(rgn), Some(rgn), Some(one), RGN_OR);
+                    let _ = DeleteObject(one.into());
+                }
+                SelectClipRgn(o.back.dc, Some(rgn));
+                o.draw();
+                SelectClipRgn(o.back.dc, None);
+                let _ = DeleteObject(rgn.into());
+            }
+            let partial = pixels(&o);
+            let wrong = partial
+                .chunks_exact(4)
+                .zip(full.chunks_exact(4))
+                .position(|(a, b)| a != b)
+                .map(|p| (p as i32 % o.vb.w, p as i32 / o.vb.w));
+            assert_eq!(wrong, None, "step {i}: first wrong pixel, damage {rects:?}");
+        }
+    }
+
+    #[test]
+    fn a_drag_step_repaints_little() {
+        let mut o = overlay();
+        let m = o.frame.monitors[0].rect;
+        (o.sel, o.drag) = (
+            Some(Rect::new(m.x + 100, m.y + 200, 800, 500)),
+            Drag::New { ax: 0, ay: 0 },
+        );
+        let a = o.snapshot();
+        o.sel = Some(Rect::new(m.x + 100, m.y + 200, 810, 508));
+        let b = o.snapshot();
+        let area: i64 = damage(&a, &b).iter().map(|r| r.w as i64 * r.h as i64).sum();
+        assert!(area < m.w as i64 * m.h as i64 / 10, "{area}");
+        assert!(damage(&b, &b).is_empty());
+    }
 }

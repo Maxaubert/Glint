@@ -14,6 +14,7 @@ use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
 };
@@ -356,6 +357,11 @@ pub fn run_command(cmd: Command) {
     for n in &frame.notes {
         log::line(n);
     }
+    if !frame.wgc.is_empty() {
+        // Ready for the next snip: this takes 60 to 80 ms per monitor.
+        let rects = frame.wgc.clone();
+        std::thread::spawn(move || glint_capture::wgc::prepare(&rects));
+    }
     log::line(&format!(
         "captured {:?} in {} ms",
         frame.image,
@@ -382,7 +388,6 @@ pub fn run_command(cmd: Command) {
         finish(image, rect, monitor, app_name);
         return;
     }
-    let started = std::time::Instant::now();
     // Start menu or Search open: the frozen picture already has it (so it can be snipped); close
     // it now, or Windows keeps it, and the taskbar, above the overlay and keeps the keyboard.
     close_shell_flyout();
@@ -411,10 +416,10 @@ pub fn run_command(cmd: Command) {
         }
     }
     match res {
-        Ok(()) => log::line(&format!(
-            "overlay shown in {} ms",
-            started.elapsed().as_millis() + t.elapsed().as_millis()
-        )),
+        Ok(()) => {
+            SHOWN_AT.set(unsafe { GetTickCount() });
+            log::line(&format!("overlay shown in {} ms", t.elapsed().as_millis()));
+        }
         Err(e) => notify("Glint", &e),
     }
 }
@@ -510,6 +515,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 overlay::cancel();
                 return LRESULT(0);
             }
+            let pressed = GetMessageTime() as u32;
+            // Pressed again while a slow capture ran: it was not meant to close the overlay
+            // that was not there yet.
+            if overlay::is_open() && pressed_before(pressed, SHOWN_AT.get()) {
+                log::line("hotkey pressed again before the overlay showed, ignored");
+                return LRESULT(0);
+            }
+            // How long the key press waited for this thread: a slow snip that is not the capture.
+            let waited = GetTickCount().wrapping_sub(pressed);
+            if waited > 50 {
+                log::line(&format!("hotkey waited {waited} ms"));
+            }
             if let Some(c) = hotkey_command(wp.0 as i32) {
                 run_command(c);
             }
@@ -560,6 +577,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 thread_local! {
     static TICKS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static PENDING: RefCell<Vec<Command>> = const { RefCell::new(Vec::new()) };
+    /// Tick count when the overlay last came up.
+    static SHOWN_AT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Tick counts wrap around after 49 days.
+fn pressed_before(pressed: u32, shown: u32) -> bool {
+    (shown.wrapping_sub(pressed) as i32) > 0
 }
 
 /// Closes the Start menu, Search or another shell flyout if it has the foreground (Esc, like a
@@ -603,6 +627,13 @@ fn close_shell_flyout() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_press_during_the_capture_is_old() {
+        assert!(pressed_before(100, 400));
+        assert!(!pressed_before(500, 400));
+        assert!(pressed_before(u32::MAX - 5, 10));
+    }
 
     #[test]
     fn parses_commands() {

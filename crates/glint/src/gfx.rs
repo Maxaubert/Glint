@@ -1,5 +1,6 @@
 //! Small GDI helpers: memory bitmaps, colours, fonts, text and alpha fills.
 
+use glint_core::image::par_rows;
 use glint_core::{Image, Rect};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, RECT};
@@ -70,16 +71,16 @@ impl Dib {
     pub fn from_image(img: &Image, dim: f32) -> Option<Dib> {
         let mut d = Dib::new(img.width as i32, img.height as i32)?;
         let k = (dim.clamp(0.0, 1.0) * 256.0) as u32;
-        for (o, p) in d
-            .pixels_mut()
-            .chunks_exact_mut(4)
-            .zip(img.data.chunks_exact(4))
-        {
-            o[0] = ((p[2] as u32 * k) >> 8) as u8;
-            o[1] = ((p[1] as u32 * k) >> 8) as u8;
-            o[2] = ((p[0] as u32 * k) >> 8) as u8;
-            o[3] = 255;
-        }
+        let row = img.width as usize * 4;
+        par_rows(d.pixels_mut(), row, |y, out| {
+            let src = &img.data[y * row..(y + 1) * row];
+            for (o, p) in out.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                o[0] = ((p[2] as u32 * k) >> 8) as u8;
+                o[1] = ((p[1] as u32 * k) >> 8) as u8;
+                o[2] = ((p[0] as u32 * k) >> 8) as u8;
+                o[3] = 255;
+            }
+        });
         Some(d)
     }
 

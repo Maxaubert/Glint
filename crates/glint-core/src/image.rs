@@ -38,16 +38,15 @@ impl Image {
     pub fn from_bgra(width: u32, height: u32, src: &[u8], stride: usize, opaque: bool) -> Self {
         let mut img = Self::new(width, height);
         let row = width as usize * 4;
-        for y in 0..height as usize {
+        par_rows(&mut img.data, row, |y, d| {
             let s = &src[y * stride..y * stride + row];
-            let d = &mut img.data[y * row..(y + 1) * row];
             for (dp, sp) in d.chunks_exact_mut(4).zip(s.chunks_exact(4)) {
                 dp[0] = sp[2];
                 dp[1] = sp[1];
                 dp[2] = sp[0];
                 dp[3] = if opaque { 255 } else { sp[3] };
             }
-        }
+        });
         img
     }
 
@@ -150,6 +149,37 @@ impl Image {
     }
 }
 
+/// Calls `f(y, row)` for every `row_bytes` row of `data`, split over a few short-lived threads
+/// when the buffer is large (a 4K frame converts in a few milliseconds instead of tens).
+pub fn par_rows(data: &mut [u8], row_bytes: usize, f: impl Fn(usize, &mut [u8]) + Sync) {
+    const SMALL: usize = 1 << 20;
+    if row_bytes == 0 {
+        return;
+    }
+    let threads = if data.len() < SMALL {
+        1
+    } else {
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+    };
+    let rows = (data.len() / row_bytes).div_ceil(threads).max(1);
+    if threads == 1 {
+        for (y, row) in data.chunks_exact_mut(row_bytes).enumerate() {
+            f(y, row);
+        }
+        return;
+    }
+    let f = &f;
+    std::thread::scope(|s| {
+        for (n, band) in data.chunks_mut(rows * row_bytes).enumerate() {
+            s.spawn(move || {
+                for (y, row) in band.chunks_exact_mut(row_bytes).enumerate() {
+                    f(n * rows + y, row);
+                }
+            });
+        }
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -184,6 +214,20 @@ mod tests {
         dst.blit(&c, -1, 4);
         assert_eq!(dst.pixel(0, 4), [3, 3, 7, 255]);
         assert_eq!(dst.pixel(0, 0), [0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn par_rows_visits_every_row_once() {
+        // Above and below the size where it splits into threads, with an uneven split.
+        for (w, h) in [(3usize, 5usize), (4096, 301)] {
+            let mut data = vec![0u8; w * h];
+            par_rows(&mut data, w, |y, row| {
+                row.iter_mut().for_each(|v| *v += (y % 200) as u8 + 1)
+            });
+            for (y, row) in data.chunks_exact(w).enumerate() {
+                assert!(row.iter().all(|&v| v == (y % 200) as u8 + 1), "row {y}");
+            }
+        }
     }
 
     #[test]
