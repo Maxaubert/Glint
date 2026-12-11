@@ -356,6 +356,11 @@ pub fn run_command(cmd: Command) {
     for n in &frame.notes {
         log::line(n);
     }
+    if !frame.wgc.is_empty() {
+        // Ready for the next snip: this takes 60 to 80 ms per monitor.
+        let rects = frame.wgc.clone();
+        std::thread::spawn(move || glint_capture::wgc::prepare(&rects));
+    }
     log::line(&format!(
         "captured {:?} in {} ms",
         frame.image,
@@ -382,7 +387,6 @@ pub fn run_command(cmd: Command) {
         finish(image, rect, monitor, app_name);
         return;
     }
-    let started = std::time::Instant::now();
     // Start menu or Search open: the frozen picture already has it (so it can be snipped); close
     // it now, or Windows keeps it, and the taskbar, above the overlay and keeps the keyboard.
     close_shell_flyout();
@@ -411,10 +415,7 @@ pub fn run_command(cmd: Command) {
         }
     }
     match res {
-        Ok(()) => log::line(&format!(
-            "overlay shown in {} ms",
-            started.elapsed().as_millis() + t.elapsed().as_millis()
-        )),
+        Ok(()) => log::line(&format!("overlay shown in {} ms", t.elapsed().as_millis())),
         Err(e) => notify("Glint", &e),
     }
 }
@@ -509,6 +510,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if wp.0 as i32 == crate::hook::ESC_ID {
                 overlay::cancel();
                 return LRESULT(0);
+            }
+            // How long the key press waited for this thread: a slow snip that is not the capture.
+            let waited = windows::Win32::System::SystemInformation::GetTickCount()
+                .wrapping_sub(GetMessageTime() as u32);
+            if waited > 50 {
+                log::line(&format!("hotkey waited {waited} ms"));
             }
             if let Some(c) = hotkey_command(wp.0 as i32) {
                 run_command(c);

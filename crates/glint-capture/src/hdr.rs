@@ -8,6 +8,7 @@
 //! highlight detail and hue.
 
 use crate::monitors::{rect, wide_to_string};
+use glint_core::image::par_rows;
 use glint_core::{Image, Rect};
 use std::ffi::c_void;
 use windows::core::{s, w, Interface, GUID, HRESULT, PCSTR, PCWSTR};
@@ -473,7 +474,7 @@ pub fn tone_map_fp16(w: u32, h: u32, src: &[u8], stride: usize, white: u32) -> I
 
     // Fast path: pure SDR content, exact 1:1 linear -> sRGB (no highlight roll-off).
     if scene_peak <= 1.02 && !has_neg {
-        for (y, out_row) in img.data.chunks_exact_mut(row_out).enumerate() {
+        par_rows(&mut img.data, row_out, |y, out_row| {
             let row = &src[y * stride..y * stride + w as usize * 8];
             for (o, p) in out_row.chunks_exact_mut(4).zip(row.chunks_exact(8)) {
                 o[0] = srgb_lut[u16::from_le_bytes([p[0], p[1]]) as usize];
@@ -481,7 +482,7 @@ pub fn tone_map_fp16(w: u32, h: u32, src: &[u8], stride: usize, white: u32) -> I
                 o[2] = srgb_lut[u16::from_le_bytes([p[4], p[5]]) as usize];
                 o[3] = 255;
             }
-        }
+        });
         return img;
     }
 
@@ -505,7 +506,7 @@ pub fn tone_map_fp16(w: u32, h: u32, src: &[u8], stride: usize, white: u32) -> I
     let max_idx = (LUT_N - 1) as f32;
     let to_u8 = |v: f32| -> u8 { lin_to_srgb[(v.clamp(0.0, 1.0) * max_idx).round() as usize] };
 
-    for (y, out_row) in img.data.chunks_exact_mut(row_out).enumerate() {
+    par_rows(&mut img.data, row_out, |y, out_row| {
         let row = &src[y * stride..y * stride + w as usize * 8];
         for (o, p) in out_row.chunks_exact_mut(4).zip(row.chunks_exact(8)) {
             let b0 = u16::from_le_bytes([p[0], p[1]]) as usize;
@@ -565,7 +566,7 @@ pub fn tone_map_fp16(w: u32, h: u32, src: &[u8], stride: usize, white: u32) -> I
             o[2] = to_u8(b);
             o[3] = 255;
         }
-    }
+    });
     img
 }
 

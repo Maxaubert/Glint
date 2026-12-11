@@ -4,11 +4,17 @@
 //!
 //! The hook is installed only when such a hotkey is configured, and the callback does no more than
 //! compare a key code, so it adds as little as possible to the system's input path.
+//!
+//! It lives on its own thread. Windows calls a low-level hook on the thread that installed it, for
+//! every key on the system: on the daemon thread each capture held up all typing, and a capture
+//! past LowLevelHooksTimeout made Windows drop the hook without a word.
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use std::sync::Mutex;
+use std::sync::mpsc::{channel, SyncSender};
+use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -112,6 +118,87 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     CallNextHookEx(None, code, wp, lp)
 }
 
+/// Asks the hook thread to install or remove the hook as wanted. wParam: an optional reply box.
+const MSG_SYNC: u32 = WM_APP;
+/// Asks the hook thread to install the hook anew.
+const MSG_REFRESH: u32 = WM_APP + 1;
+
+type Reply = SyncSender<Result<(), String>>;
+
+/// The hook thread's id; the thread starts the first time it is needed.
+fn hook_thread() -> u32 {
+    static THREAD: OnceLock<u32> = OnceLock::new();
+    *THREAD.get_or_init(|| {
+        let (tx, rx) = channel();
+        // A small stack: the thread only waits and compares key codes.
+        let spawned = std::thread::Builder::new()
+            .name("glint-hook".into())
+            .stack_size(64 * 1024)
+            .spawn(move || unsafe {
+                let mut msg = MSG::default();
+                // Makes the message queue before anyone posts to it.
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                let _ = tx.send(GetCurrentThreadId());
+                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    match msg.message {
+                        MSG_SYNC => {
+                            let result = sync();
+                            if msg.wParam.0 != 0 {
+                                let reply = Box::from_raw(msg.wParam.0 as *mut Reply);
+                                let _ = reply.send(result);
+                            }
+                        }
+                        MSG_REFRESH => reinstall(),
+                        _ => {
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                }
+            });
+        spawned.ok().and_then(|_| rx.recv().ok()).unwrap_or(0)
+    })
+}
+
+fn post(msg: u32, wp: usize) -> bool {
+    unsafe { PostThreadMessageW(hook_thread(), msg, WPARAM(wp), LPARAM(0)) }.is_ok()
+}
+
+fn install() -> Result<HHOOK, String> {
+    let hinst = unsafe { GetModuleHandleW(None) }.map_err(|e| e.to_string())?;
+    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), Some(hinst.into()), 0) }
+        .map_err(|e| format!("keyboard hook: {e}"))
+}
+
+fn remove(h: isize) {
+    if h != 0 {
+        unsafe {
+            let _ = UnhookWindowsHookEx(HHOOK(h as *mut _));
+        }
+    }
+}
+
+/// Hook thread only: installed when a hotkey needs it or the overlay wants Esc.
+fn sync() -> Result<(), String> {
+    let wanted =
+        ESC_GUARD.load(Ordering::Relaxed) || ENTRIES.lock().map(|e| !e.is_empty()).unwrap_or(true);
+    if !wanted {
+        remove(HOOK.swap(0, Ordering::Relaxed));
+    } else if HOOK.load(Ordering::Relaxed) == 0 {
+        HOOK.store(install()?.0 as isize, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// Hook thread only: the new hook first, so no key slips between the two.
+fn reinstall() {
+    if HOOK.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    if let Ok(h) = install() {
+        remove(HOOK.swap(h.0 as isize, Ordering::Relaxed));
+    }
+}
+
 /// Sets the hotkeys the hook handles (`(id, mods, vk)`); installs or removes the hook as needed.
 pub fn set(target: HWND, list: &[(i32, u32, u32)]) -> Result<(), String> {
     TARGET.store(target.0 as isize, Ordering::Relaxed);
@@ -121,23 +208,14 @@ pub fn set(target: HWND, list: &[(i32, u32, u32)]) -> Result<(), String> {
             .map(|&(id, mods, vk)| Entry { id, mods, vk })
             .collect();
     }
-    let installed = HOOK.load(Ordering::Relaxed) != 0;
-    if list.is_empty() {
-        if installed {
-            let h = HHOOK(HOOK.swap(0, Ordering::Relaxed) as *mut _);
-            unsafe {
-                let _ = UnhookWindowsHookEx(h);
-            }
-        }
-        return Ok(());
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+    let reply = Box::into_raw(Box::new(tx));
+    if !post(MSG_SYNC, reply as usize) {
+        drop(unsafe { Box::from_raw(reply) });
+        return Err("keyboard hook thread did not start".into());
     }
-    if !installed {
-        let hinst = unsafe { GetModuleHandleW(None) }.map_err(|e| e.to_string())?;
-        let h = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), Some(hinst.into()), 0) }
-            .map_err(|e| format!("keyboard hook: {e}"))?;
-        HOOK.store(h.0 as isize, Ordering::Relaxed);
-    }
-    Ok(())
+    rx.recv_timeout(std::time::Duration::from_secs(2))
+        .unwrap_or_else(|_| Err("keyboard hook thread did not answer".into()))
 }
 
 /// While the snip overlay is open, Esc cancels it even when the overlay does not have the keyboard
@@ -145,47 +223,17 @@ pub fn set(target: HWND, list: &[(i32, u32, u32)]) -> Result<(), String> {
 /// Installs the hook for that time if no Win+ hotkey needs it.
 pub fn guard_escape(target: HWND, on: bool) {
     ESC_GUARD.store(on, Ordering::Relaxed);
-    if on {
-        if TARGET.load(Ordering::Relaxed) == 0 {
-            TARGET.store(target.0 as isize, Ordering::Relaxed);
-        }
-        if HOOK.load(Ordering::Relaxed) == 0 {
-            if let Ok(hinst) = unsafe { GetModuleHandleW(None) } {
-                if let Ok(h) =
-                    unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), Some(hinst.into()), 0) }
-                {
-                    HOOK.store(h.0 as isize, Ordering::Relaxed);
-                }
-            }
-        }
-    } else {
-        let wanted = ENTRIES.lock().map(|e| !e.is_empty()).unwrap_or(true);
-        if !wanted {
-            let h = HOOK.swap(0, Ordering::Relaxed);
-            if h != 0 {
-                unsafe {
-                    let _ = UnhookWindowsHookEx(HHOOK(h as *mut _));
-                }
-            }
-        }
+    if on && TARGET.load(Ordering::Relaxed) == 0 {
+        TARGET.store(target.0 as isize, Ordering::Relaxed);
     }
+    post(MSG_SYNC, 0);
 }
 
 /// Re-installs the hook if one is wanted. Windows silently drops a low-level hook whose callback
 /// is ever slower than LowLevelHooksTimeout (for example while a game is loading), with no error and
 /// no notice, so the daemon calls this every 30 seconds to heal it (Wind issue #156 is the same bug).
 pub fn refresh() {
-    let old = HOOK.load(Ordering::Relaxed);
-    if old == 0 {
-        return;
-    }
-    let Ok(hinst) = (unsafe { GetModuleHandleW(None) }) else {
-        return;
-    };
-    if let Ok(h) = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc), Some(hinst.into()), 0) } {
-        HOOK.store(h.0 as isize, Ordering::Relaxed);
-        unsafe {
-            let _ = UnhookWindowsHookEx(HHOOK(old as *mut _));
-        }
+    if HOOK.load(Ordering::Relaxed) != 0 {
+        post(MSG_REFRESH, 0);
     }
 }

@@ -5,7 +5,7 @@ Research (feature ideas, stack, capture APIs): `C:\Users\Admin\Documents\Claude\
 
 ## Layout
 - `crates/glint-core`: geometry, Image, PNG/DIB codecs, clipboard, config.toml, naming, registry settings (`system`).
-- `crates/glint-capture`: GDI capture (SDR), automatic FP16 scRGB capture (DXGI / WGC under Wind) with adaptive PQ HDR tone mapping (`hdr_color_correction`), monitors.
+- `crates/glint-capture`: GDI capture (SDR), automatic FP16 scRGB capture (WGC, DXGI as fallback) with adaptive PQ HDR tone mapping (`hdr_color_correction`), monitors.
 - `crates/glint`: background daemon, plain Win32/GDI on purpose (idle RAM ~1.9 MB). Overlay, preview card.
   No tray icon (owner, 2026-11-12): a Start menu launch opens Settings; notices are message boxes.
 - `crates/glint-editor`: Slint 1.18 (software renderer) + tiny-skia; model/editor/render are UI-free and unit-tested.
@@ -24,6 +24,10 @@ Research (feature ideas, stack, capture APIs): `C:\Users\Admin\Documents\Claude\
 - Overlay is a plain crosshair: no loupe, no guide lines (owner, 2026-11-12).
 - Wind (owner's magnifier) zooms every capture API: `wind.rs` asks Wind for a capture blink (Wind #565).
 - No window capture (owner decision, 2026-11-12).
+- WGC uses a WARP (software) D3D device: a GPU device costs 200 to 750 ms per snip. A used capture item
+  holds about 64 MB, so drop it and `wgc::prepare` a fresh one. Time it with `--example stages`.
+- The overlay repaints only `damage()` (a test compares it with a full repaint). Anything new it draws
+  must be in `Shown`, or it stays stale on screen.
 
 ## Build, test, release
 - Typecheck/lint: `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings`

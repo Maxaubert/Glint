@@ -2,8 +2,8 @@
 //!
 //! SDR monitors are grabbed with GDI `BitBlt` (fast, no yellow border, no GPU state kept).
 //! HDR monitors are detected via `QueryDisplayConfig` (in `user32.dll`, zero DirectX DLLs loaded
-//! on SDR systems) and automatically captured in FP16 scRGB (via DXGI Desktop Duplication, or
-//! WGC FP16 under Wind / rotated displays), then adaptively tone-mapped to sRGB.
+//! on SDR systems) and automatically captured in FP16 scRGB (via Windows.Graphics.Capture, with
+//! DXGI Desktop Duplication as the fallback), then adaptively tone-mapped to sRGB.
 
 pub mod gdi;
 pub mod hdr;
@@ -22,6 +22,8 @@ pub struct Frame {
     /// Virtual-desktop coordinates of the image's top-left pixel.
     pub origin: (i32, i32),
     pub monitors: Vec<Monitor>,
+    /// Monitors captured with Windows.Graphics.Capture: `wgc::prepare` them for the next time.
+    pub wgc: Vec<Rect>,
     /// Things that went wrong but did not stop the capture (for the log).
     pub notes: Vec<String>,
 }
@@ -70,6 +72,7 @@ pub fn capture_desktop(hdr_correct: bool) -> Result<Frame, String> {
             image,
             origin: (vb.x, vb.y),
             monitors,
+            wgc: Vec::new(),
             notes,
         });
     }
@@ -80,26 +83,24 @@ pub fn capture_desktop(hdr_correct: bool) -> Result<Frame, String> {
     } else {
         gdi::capture(&vb)?
     };
-    let dxgi_outs = match hdr::hdr_outputs() {
-        Ok(outs) => outs,
-        Err(e) => {
-            notes.push(format!("HDR output enumeration failed: {e}"));
-            Vec::new()
-        }
-    };
     for (m, info) in monitors.iter().zip(&hdr_infos) {
         if !info.enabled {
             continue;
         }
-        let captured = dxgi_outs
-            .iter()
-            .find(|o| o.device == m.device)
-            .map(hdr::capture_output)
-            .unwrap_or_else(|| Err("no matching DXGI HDR output".into()))
+        // WGC first: it needs no hardware device, so it is far quicker than Desktop Duplication,
+        // which stays as the fallback.
+        let captured = wgc::capture_monitor_timed(&m.rect, Some(info.sdr_white_level))
+            .map(|(image, times)| {
+                notes.push(format!("HDR {} via WGC: {times}", m.device));
+                image
+            })
             .or_else(|e1| {
-                // Rotated HDR monitors or DXGI access errors fall back to WGC FP16.
-                wgc::capture_monitor(&m.rect, Some(info.sdr_white_level))
-                    .map_err(|e2| format!("DXGI: {e1}; WGC: {e2}"))
+                hdr::hdr_outputs()?
+                    .iter()
+                    .find(|o| o.device == m.device)
+                    .map(hdr::capture_output)
+                    .unwrap_or_else(|| Err("no matching DXGI HDR output".into()))
+                    .map_err(|e2| format!("WGC: {e1}; DXGI: {e2}"))
             });
         match captured {
             Ok(img) => image.blit(&img, m.rect.x - vb.x, m.rect.y - vb.y),
@@ -116,10 +117,17 @@ pub fn capture_desktop(hdr_correct: bool) -> Result<Frame, String> {
             }
         }
     }
+    let wgc = monitors
+        .iter()
+        .zip(&hdr_infos)
+        .filter(|(_, i)| i.enabled)
+        .map(|(m, _)| m.rect)
+        .collect();
     Ok(Frame {
         image,
         origin: (vb.x, vb.y),
         monitors,
+        wgc,
         notes,
     })
 }
@@ -133,7 +141,7 @@ pub fn capture_desktop_wgc(hdr_correct: bool) -> Result<Frame, String> {
         return Err("no monitors found".into());
     }
     let vb = virtual_bounds(&monitors);
-    let mut image = Image::new(vb.w as u32, vb.h as u32);
+    let mut image = Image::new(0, 0);
     let mut notes = Vec::new();
     for m in &monitors {
         let hdr_white = if hdr_correct {
@@ -142,20 +150,27 @@ pub fn capture_desktop_wgc(hdr_correct: bool) -> Result<Frame, String> {
         } else {
             None
         };
-        let img = wgc::capture_monitor(&m.rect, hdr_white)?;
-        if hdr_white.is_some() {
-            notes.push(format!(
-                "HDR colour-corrected {} via WGC FP16 (white={})",
-                m.device,
-                hdr_white.unwrap_or(1000)
-            ));
+        let (img, times) = wgc::capture_monitor_timed(&m.rect, hdr_white)?;
+        notes.push(match hdr_white {
+            Some(white) => format!("{} WGC FP16 (white={white}): {times}", m.device),
+            None => format!("{} WGC: {times}", m.device),
+        });
+        // One monitor that fills the desktop: take its picture as is, no second 4K copy.
+        if monitors.len() == 1 && (img.width, img.height) == (vb.w as u32, vb.h as u32) {
+            image = img;
+        } else {
+            if image.data.is_empty() {
+                image = Image::new(vb.w as u32, vb.h as u32);
+            }
+            image.blit(&img, m.rect.x - vb.x, m.rect.y - vb.y);
         }
-        image.blit(&img, m.rect.x - vb.x, m.rect.y - vb.y);
     }
+    let wgc = monitors.iter().map(|m| m.rect).collect();
     Ok(Frame {
         image,
         origin: (vb.x, vb.y),
         monitors,
+        wgc,
         notes,
     })
 }
@@ -175,6 +190,7 @@ pub fn synthetic_desktop() -> Frame {
         image,
         origin: (vb.x, vb.y),
         monitors,
+        wgc: Vec::new(),
         notes: vec!["synthetic desktop".into()],
     }
 }
