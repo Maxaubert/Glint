@@ -2,14 +2,16 @@
 //! claimed with RegisterHotKey. A low-level keyboard hook sees them first: Glint takes the key
 //! press, tells its own window, and stops Windows from acting on it.
 //!
-//! The hook is installed only when such a hotkey is configured, and the callback does no more than
-//! compare a key code, so it adds as little as possible to the system's input path.
+//! The hook is installed only when such a hotkey is configured, and the callback does little more
+//! than compare key codes, so it adds as little as possible to the system's input path.
+//! `chord.rs` decides which events make a hotkey, in any press order.
 //!
 //! It lives on its own thread. Windows calls a low-level hook on the thread that installed it, for
 //! every key on the system: on the daemon thread each capture held up all typing, and a capture
 //! past LowLevelHooksTimeout made Windows drop the hook without a word.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use crate::chord::{Chord, Entry, HOLD_MS};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, SyncSender};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -18,17 +20,12 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-#[derive(Clone, Copy)]
-struct Entry {
-    id: i32,
-    mods: u32,
-    vk: u32,
-}
-
 static ENTRIES: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 static TARGET: AtomicIsize = AtomicIsize::new(0);
 static HOOK: AtomicIsize = AtomicIsize::new(0);
-static SWALLOW_UP: AtomicBool = AtomicBool::new(false);
+static CHORD: Mutex<Chord> = Mutex::new(Chord::new());
+/// The timer that ends the wait for a missing modifier.
+static HOLD_TIMER: AtomicUsize = AtomicUsize::new(0);
 /// True while the snip overlay is open: Esc anywhere cancels it (see `guard_escape`).
 static ESC_GUARD: AtomicBool = AtomicBool::new(false);
 
@@ -54,23 +51,62 @@ fn held() -> u32 {
     m
 }
 
-/// Presses and releases an unassigned key, so releasing Win afterwards does not open Start.
-fn mask_win_key() {
-    let key = |flags| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(0xE8),
-                wScan: 0,
-                dwFlags: flags,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    let inputs = [key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)];
+/// Sends (key, down) events. They are marked injected, so the hook lets them through.
+fn send(keys: &[(u32, bool)]) {
+    let inputs: Vec<INPUT> = keys
+        .iter()
+        .map(|&(vk, down)| {
+            let mut flags = KEYBD_EVENT_FLAGS(0);
+            if !down {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            if vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32 {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk as u16),
+                        wScan: unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) } as u16,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            }
+        })
+        .collect();
     unsafe {
         SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Presses and releases an unassigned key, so releasing Win afterwards does not open Start.
+fn mask_win_key() {
+    send(&[(0xE8, true), (0xE8, false)]);
+}
+
+fn start_hold_timer() {
+    unsafe {
+        let old = HOLD_TIMER.swap(SetTimer(None, 0, HOLD_MS, None), Ordering::Relaxed);
+        if old != 0 {
+            let _ = KillTimer(None, old);
+        }
+    }
+}
+
+/// Hook thread only: no modifier came, so the held-back key goes on its way.
+fn end_hold() {
+    let timer = HOLD_TIMER.swap(0, Ordering::Relaxed);
+    if timer != 0 {
+        unsafe {
+            let _ = KillTimer(None, timer);
+        }
+    }
+    let key = CHORD.lock().ok().and_then(|mut c| c.expire());
+    if let Some(vk) = key {
+        send(&[(vk, true)]);
     }
 }
 
@@ -80,12 +116,10 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let injected = kb.flags.0 & LLKHF_INJECTED.0 != 0;
         if !injected {
             let down = wp.0 as u32 == WM_KEYDOWN || wp.0 as u32 == WM_SYSKEYDOWN;
+            let win = kb.vkCode == VK_LWIN.0 as u32 || kb.vkCode == VK_RWIN.0 as u32;
             // While the overlay is open the Win key must not open Start: a masking key while Win
             // is down makes Windows skip the Start menu on release (Win+ combos still work).
-            if ESC_GUARD.load(Ordering::Relaxed)
-                && down
-                && (kb.vkCode == VK_LWIN.0 as u32 || kb.vkCode == VK_RWIN.0 as u32)
-            {
+            if ESC_GUARD.load(Ordering::Relaxed) && down && win {
                 mask_win_key();
             }
             if ESC_GUARD.load(Ordering::Relaxed) && kb.vkCode == VK_ESCAPE.0 as u32 {
@@ -95,23 +129,27 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
                 return LRESULT(1);
             }
-            let hit = ENTRIES
-                .lock()
-                .ok()
-                .and_then(|e| e.iter().find(|e| e.vk == kb.vkCode).copied());
-            if let Some(e) = hit {
-                if down && held() == e.mods {
-                    let hwnd = HWND(TARGET.load(Ordering::Relaxed) as *mut _);
-                    let _ = PostMessageW(Some(hwnd), WM_HOTKEY, WPARAM(e.id as usize), LPARAM(0));
-                    SWALLOW_UP.store(true, Ordering::Relaxed);
-                    if e.mods & 8 != 0 {
-                        mask_win_key();
-                    }
-                    return LRESULT(1);
+            let mods = held();
+            let verdict = match (ENTRIES.lock(), CHORD.lock()) {
+                (Ok(entries), Ok(mut chord)) => chord.key(&entries, kb.vkCode, down, mods, kb.time),
+                _ => Default::default(),
+            };
+            if verdict.wait {
+                start_hold_timer();
+            }
+            send(&verdict.send);
+            if let Some(id) = verdict.fire {
+                let hwnd = HWND(TARGET.load(Ordering::Relaxed) as *mut _);
+                let _ = PostMessageW(Some(hwnd), WM_HOTKEY, WPARAM(id as usize), LPARAM(0));
+                if win {
+                    // Win completed the hotkey: mask once Windows has seen it go down.
+                    post(MSG_MASK, 0);
+                } else if mods & 8 != 0 {
+                    mask_win_key();
                 }
-                if !down && SWALLOW_UP.swap(false, Ordering::Relaxed) {
-                    return LRESULT(1);
-                }
+            }
+            if verdict.swallow {
+                return LRESULT(1);
             }
         }
     }
@@ -122,6 +160,8 @@ unsafe extern "system" fn proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
 const MSG_SYNC: u32 = WM_APP;
 /// Asks the hook thread to install the hook anew.
 const MSG_REFRESH: u32 = WM_APP + 1;
+/// Asks the hook thread to mask the Win key.
+const MSG_MASK: u32 = WM_APP + 2;
 
 type Reply = SyncSender<Result<(), String>>;
 
@@ -149,6 +189,8 @@ fn hook_thread() -> u32 {
                             }
                         }
                         MSG_REFRESH => reinstall(),
+                        MSG_MASK => mask_win_key(),
+                        WM_TIMER => end_hold(),
                         _ => {
                             DispatchMessageW(&msg);
                         }
