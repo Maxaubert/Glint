@@ -548,10 +548,12 @@ impl Overlay {
         // Several icons in one group mean "any of these".
         let keys = |names: &[&str]| Hint::Keys(names.iter().map(|s| s.to_string()).collect());
         let mut items: Vec<(Vec<Hint>, &str)> = Vec::new();
-        if self.sel.is_some() && !self.capture_on_release {
+        // `target`, like `Shown`: an empty selection is none.
+        let selected = self.target().is_some();
+        if selected && !self.capture_on_release {
             items.push((vec![keys(&["Enter"])], "Snip"));
             items.push((vec![Hint::Mouse(Left)], "Adjust with the handles"));
-        } else if self.sel.is_some() {
+        } else if selected {
             items.push((vec![Hint::Mouse(Left)], "Let go to snip"));
         } else {
             items.push((vec![Hint::Mouse(Left)], "Drag to snip"));
@@ -1004,6 +1006,8 @@ mod tests {
             (at(300, 300, 200, 200), new),
             (at(300, 300, 200, 200), Drag::None),
             (at(301, 300, 200, 200), Drag::None),
+            // A handle dragged onto the opposite edge leaves an empty selection.
+            (at(301, 300, 0, 200), Drag::None),
             (None, Drag::None),
         ];
         o.draw();

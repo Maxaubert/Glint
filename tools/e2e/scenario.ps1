@@ -180,7 +180,11 @@ Check 'daemon starts' $found "(window $([W]::FindWindow('GlintDaemon', [NullStri
   $ed = Start-Process -FilePath "$Bin\glint-editor.exe" -ArgumentList @('--file', $png, '--name', 'e2e.png') -PassThru
   $okWin = Wait-Until { (EdWin $ed) -ne [IntPtr]::Zero } 10000
   Check 'editor window opens' $okWin
-  if ($okWin) { $t = Title (EdWin $ed); Check 'title shows the image size' ($t -like 'e2e.png (800 * 500) - Glint') $t }
+  if ($okWin) {
+    # The window can exist a moment before its title is set.
+    $titled = Wait-Until { (Title (EdWin $ed)) -like 'e2e.png (800 * 500) - Glint' }
+    Check 'title shows the image size' $titled (Title (EdWin $ed))
+  }
   if ($okWin) {
     Start-Sleep -Milliseconds 800
     $hw = EdWin $ed

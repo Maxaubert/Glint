@@ -15,6 +15,7 @@
 use crate::hdr::proc_addr;
 use glint_core::{Image, Rect};
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Instant;
 use windows::core::{IInspectable, Interface, HRESULT};
@@ -121,12 +122,14 @@ fn new_item(mon: HMONITOR) -> Result<GraphicsCaptureItem, String> {
     unsafe { interop.CreateForMonitor(mon) }.map_err(e)
 }
 
-/// The capture item of `mon`: the prepared one when it still has the monitor's size.
+/// The capture item of `mon`: the prepared one when it still has the monitor's size. It leaves the
+/// cache, because an item is used once.
 fn item_for(mon: HMONITOR, rect: &Rect) -> Result<GraphicsCaptureItem, String> {
-    let ready = items()
-        .iter()
-        .find(|(k, _)| *k == mon.0 as isize)
-        .map(|(_, i)| i.clone());
+    let ready = {
+        let mut items = items();
+        let at = items.iter().position(|(k, _)| *k == mon.0 as isize);
+        at.map(|i| items.swap_remove(i).1)
+    };
     match ready {
         Some(item)
             if item
@@ -169,12 +172,19 @@ pub fn capture_monitor_timed(
     unsafe {
         let _ = RoInitialize(RO_INIT_MULTITHREADED);
     }
-    capture_with(D3D_DRIVER_TYPE_WARP, rect, hdr_white_level).or_else(|first| {
-        // A stale item (monitor unplugged and back) or a machine where WARP cannot capture.
-        items().clear();
-        capture_with(D3D_DRIVER_TYPE_HARDWARE, rect, hdr_white_level)
-            .map(|(image, t)| (image, format!("{t}, on the GPU after: {first}")))
-            .map_err(|second| format!("software: {first}; GPU: {second}"))
+    /// Set once the software device failed where the GPU worked: do not wait for it again.
+    static GPU_ONLY: AtomicBool = AtomicBool::new(false);
+    let gpu = || capture_with(D3D_DRIVER_TYPE_HARDWARE, rect, hdr_white_level);
+    if GPU_ONLY.load(Ordering::Relaxed) {
+        return gpu();
+    }
+    let warp = || capture_with(D3D_DRIVER_TYPE_WARP, rect, hdr_white_level);
+    // The second try has a fresh item: a prepared one goes stale when a monitor drops off and
+    // comes back.
+    warp().or_else(|_| warp()).or_else(|first| {
+        let (image, times) = gpu().map_err(|second| format!("software: {first}; GPU: {second}"))?;
+        GPU_ONLY.store(true, Ordering::Relaxed);
+        Ok((image, format!("{times}, on the GPU after: {first}")))
     })
 }
 
@@ -252,7 +262,6 @@ fn capture_with(
         drop(pool);
         // A used item keeps frame buffers alive (about 64 MB at 4K HDR), and D3D11 destroys
         // released objects late. Drop both now; `prepare` makes a fresh item for the next snip.
-        forget(mon);
         drop(item);
         ctx.ClearState();
         ctx.Flush();
