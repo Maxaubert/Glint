@@ -2,6 +2,7 @@
 
 Windows 11 snipping tool in Rust. Spec, plan and decisions: `docs/2026-11-12-v1-spec-and-plan.md`.
 Research (feature ideas, stack, capture APIs): `C:\Users\Admin\Documents\Claude\research\glint\2026-11-12-brainstorm-and-stack.md`.
+Snip performance (causes, numbers, open items): `C:\Users\Admin\Documents\Claude\research\glint\2026-12-11-snip-performance.md`.
 
 ## Layout
 - `crates/glint-core`: geometry, Image, PNG/DIB codecs, clipboard, config.toml, naming, registry settings (`system`).

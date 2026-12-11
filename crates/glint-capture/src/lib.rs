@@ -49,6 +49,15 @@ impl Frame {
 /// Grabs every monitor. Needs a per-monitor-DPI-aware process.
 /// `hdr_correct`: automatically capture HDR monitors in FP16 scRGB and tone-map them to sRGB.
 pub fn capture_desktop(hdr_correct: bool) -> Result<Frame, String> {
+    desktop(hdr_correct, true)
+}
+
+/// `capture_desktop` for when Windows.Graphics.Capture just failed: do not wait for it again.
+pub fn capture_desktop_without_wgc(hdr_correct: bool) -> Result<Frame, String> {
+    desktop(hdr_correct, false)
+}
+
+fn desktop(hdr_correct: bool, use_wgc: bool) -> Result<Frame, String> {
     let monitors = monitors::enumerate();
     if monitors.is_empty() {
         return Err("no monitors found".into());
@@ -89,7 +98,12 @@ pub fn capture_desktop(hdr_correct: bool) -> Result<Frame, String> {
         }
         // WGC first: it needs no hardware device, so it is far quicker than Desktop Duplication,
         // which stays as the fallback.
-        let captured = wgc::capture_monitor_timed(&m.rect, Some(info.sdr_white_level))
+        let wgc_try = if use_wgc {
+            wgc::capture_monitor_timed(&m.rect, Some(info.sdr_white_level))
+        } else {
+            Err("skipped".into())
+        };
+        let captured = wgc_try
             .map(|(image, times)| {
                 notes.push(format!("HDR {} via WGC: {times}", m.device));
                 image
@@ -120,7 +134,7 @@ pub fn capture_desktop(hdr_correct: bool) -> Result<Frame, String> {
     let wgc = monitors
         .iter()
         .zip(&hdr_infos)
-        .filter(|(_, i)| i.enabled)
+        .filter(|(_, i)| use_wgc && i.enabled)
         .map(|(m, _)| m.rect)
         .collect();
     Ok(Frame {

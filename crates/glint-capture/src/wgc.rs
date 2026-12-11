@@ -179,9 +179,12 @@ pub fn capture_monitor_timed(
         return gpu();
     }
     let warp = || capture_with(D3D_DRIVER_TYPE_WARP, rect, hdr_white_level);
-    // The second try has a fresh item: a prepared one goes stale when a monitor drops off and
-    // comes back.
-    warp().or_else(|_| warp()).or_else(|first| {
+    // A prepared item goes stale when a monitor drops off and comes back: then try once more with
+    // a fresh one. Without one, a second try would only repeat a failure (and its 1 s wait).
+    let mon = monitor_of(rect).0 as isize;
+    let prepared = items().iter().any(|(k, _)| *k == mon);
+    let first = warp().or_else(|e| if prepared { warp() } else { Err(e) });
+    first.or_else(|first| {
         let (image, times) = gpu().map_err(|second| format!("software: {first}; GPU: {second}"))?;
         GPU_ONLY.store(true, Ordering::Relaxed);
         Ok((image, format!("{times}, on the GPU after: {first}")))
@@ -199,6 +202,7 @@ fn capture_with(
     unsafe {
         let (dev, ctx) = device(driver)?;
         let d3d = winrt_device(&dev)?;
+        let at_device = ms();
         let mon = monitor_of(rect);
         let item = item_for(mon, rect)?;
         let size = item.Size().map_err(e)?;
@@ -268,7 +272,10 @@ fn capture_with(
         if let Ok(d3) = dev.cast::<IDXGIDevice3>() {
             d3.Trim();
         }
-        let times = format!("item {at_item} ms, frame {at_frame} ms, done {} ms", ms());
+        let times = format!(
+            "device {at_device} ms, item {at_item} ms, frame {at_frame} ms, done {} ms",
+            ms()
+        );
         Ok((img, times))
     }
 }
