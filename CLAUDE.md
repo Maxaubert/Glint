@@ -23,7 +23,7 @@ Snip performance (causes, numbers, open items): `C:\Users\Admin\Documents\Claude
 - No global hotkeys that apps use (Ctrl+Shift+S/W/F/R were rejected). Default is Win+Shift+S, taken from
   Windows with a low-level keyboard hook (`hook.rs`, re-installed every 30 s); other Win+ combos also use the hook.
 - Win+ hotkeys fire in any press order (`chord.rs`, owner 2026-12-11). A key pressed with Win but before the
-  other modifier is held back 150 ms, then sent on, so Win+S still works.
+  other modifier is held back 250 ms, then sent on, so Win+S still works.
 - Overlay is a plain crosshair: no loupe, no guide lines (owner, 2026-11-12).
 - Wind (owner's magnifier) zooms every capture API: `wind.rs` asks Wind for a capture blink (Wind #565).
 - No window capture (owner decision, 2026-11-12).

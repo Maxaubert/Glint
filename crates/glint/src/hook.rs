@@ -60,7 +60,10 @@ fn send(keys: &[(u32, bool)]) {
             if !down {
                 flags |= KEYEVENTF_KEYUP;
             }
-            if vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32 {
+            // Right Ctrl, right Alt, Win, the arrows: without the flag they count as their
+            // left-hand or number-pad twins, and then stick.
+            let scan = unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) };
+            if scan >> 8 == 0xE0 || vk == VK_LWIN.0 as u32 || vk == VK_RWIN.0 as u32 {
                 flags |= KEYEVENTF_EXTENDEDKEY;
             }
             INPUT {
@@ -68,7 +71,7 @@ fn send(keys: &[(u32, bool)]) {
                 Anonymous: INPUT_0 {
                     ki: KEYBDINPUT {
                         wVk: VIRTUAL_KEY(vk as u16),
-                        wScan: unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC) } as u16,
+                        wScan: (scan & 0xFF) as u16,
                         dwFlags: flags,
                         time: 0,
                         dwExtraInfo: 0,

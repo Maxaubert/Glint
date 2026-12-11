@@ -17,9 +17,9 @@ pub const SHIFT: u32 = 4;
 pub const WIN: u32 = 8;
 
 /// The key may land this long before the last modifier.
-const LATE_MS: u32 = 300;
-/// How long a key is held back while a modifier is missing.
-pub const HOLD_MS: u32 = 150;
+const LATE_MS: u32 = 250;
+/// How long a key is held back while a modifier is missing: the same, so every order has as long.
+pub const HOLD_MS: u32 = LATE_MS;
 /// Auto-repeat starts within this; a later press is a new one (a key-up can be lost, for example
 /// behind a UAC prompt).
 const REPEAT_MS: u32 = 1500;
@@ -52,10 +52,11 @@ struct Pressed {
 
 #[derive(Default)]
 pub struct Chord {
-    /// A hotkey's key that went to the apps without all its modifiers.
+    /// A hotkey's key that the apps have seen go down, without all its modifiers. Its release
+    /// must reach them too, or the key sticks.
     early: Option<Pressed>,
-    /// A hotkey's key that is held back.
-    held: Option<u32>,
+    /// A hotkey's key that is held back, and when it went down.
+    held: Option<(u32, u32)>,
     /// The key that fired, until it is released: (vk, was it kept from the apps, last seen).
     fired: Option<(u32, bool, u32)>,
 }
@@ -89,7 +90,7 @@ impl Chord {
                 self.modifier_down(entries, vk, bit, mods, time, &mut v);
             } else if bit == WIN {
                 // Win let go while the key waits: the app gets Win+key after all.
-                if let Some(key) = self.held.take() {
+                if let Some((key, _)) = self.held.take() {
                     v.swallow = true;
                     v.send = vec![(key, true), (vk, false)];
                 }
@@ -104,7 +105,13 @@ impl Chord {
 
     /// The wait is over: send on the key that was held back.
     pub fn expire(&mut self) -> Option<u32> {
-        self.held.take()
+        let (vk, at) = self.held.take()?;
+        self.early = Some(Pressed {
+            vk,
+            first: at,
+            last: at,
+        });
+        Some(vk)
     }
 
     fn fire(&mut self, e: &Entry, kept: bool, time: u32, v: &mut Verdict) {
@@ -127,7 +134,7 @@ impl Chord {
             return; // auto-repeat
         }
         let now = mods | bit;
-        if let Some(key) = self.held {
+        if let Some((key, _)) = self.held {
             if let Some(e) = entries.iter().find(|e| e.vk == key && e.mods == now) {
                 self.fire(e, true, time, v);
             } else if !entries.iter().any(|e| e.vk == key && now & !e.mods == 0) {
@@ -153,7 +160,13 @@ impl Chord {
                 return;
             }
         }
-        if let Some(key) = self.held {
+        if let Some(p) = &mut self.early {
+            if p.vk == vk && time.wrapping_sub(p.last) < REPEAT_MS {
+                p.last = time;
+                return; // auto-repeat of a key the apps already have
+            }
+        }
+        if let Some((key, _)) = self.held {
             v.swallow = true;
             if key != vk {
                 self.held = None;
@@ -167,27 +180,22 @@ impl Chord {
             v.swallow = true;
         } else if mods & WIN != 0 && ours().any(|e| e.mods & WIN != 0 && mods & !e.mods == 0) {
             self.early = None;
-            self.held = Some(vk);
+            self.held = Some((vk, time));
             v.swallow = true;
             v.wait = true;
         } else if ours().any(|e| mods & !e.mods == 0) {
-            match &mut self.early {
-                Some(p) if p.vk == vk && time.wrapping_sub(p.last) < REPEAT_MS => p.last = time,
-                _ => {
-                    self.early = Some(Pressed {
-                        vk,
-                        first: time,
-                        last: time,
-                    })
-                }
-            }
+            self.early = Some(Pressed {
+                vk,
+                first: time,
+                last: time,
+            });
         } else {
             self.early = None; // another key: this is typing, not a hotkey
         }
     }
 
     fn key_up(&mut self, vk: u32, v: &mut Verdict) {
-        if self.held == Some(vk) {
+        if self.held.is_some_and(|(key, _)| key == vk) {
             // Tapped and released within the wait.
             self.held = None;
             v.swallow = true;
@@ -305,6 +313,28 @@ mod tests {
         b.down(LWIN);
         b.down(S);
         assert_eq!(b.up(LWIN).send, [(S, true), (LWIN, false)]);
+        assert_eq!(b.fired, 0);
+    }
+
+    /// Whatever the apps saw go down, they must also see come up.
+    #[test]
+    fn a_delivered_key_does_not_stick() {
+        // S sent on after the wait, then Shift, then auto-repeat.
+        let mut b = Board::default();
+        b.down(LWIN);
+        b.down(S);
+        assert_eq!(b.chord.expire(), Some(S));
+        b.event(LSHIFT, true, HOLD_MS + 1);
+        b.event(S, true, 200);
+        assert!(!b.up(S).swallow);
+        assert_eq!(b.fired, 0);
+        // S typed first, held with Win into auto-repeat, then Shift.
+        let mut b = Board::default();
+        b.down(S);
+        b.down(LWIN);
+        b.event(S, true, 500);
+        b.down(LSHIFT);
+        assert!(!b.up(S).swallow);
         assert_eq!(b.fired, 0);
     }
 
