@@ -8,6 +8,7 @@
 #![windows_subsystem = "windows"]
 
 mod app;
+mod chord;
 mod feedback;
 mod gfx;
 mod hook;
