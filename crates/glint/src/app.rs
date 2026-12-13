@@ -482,7 +482,7 @@ fn test_dir_set() -> bool {
 
 fn spawn_editor(args: &[String]) {
     let exe = paths::sibling_exe("glint-editor.exe");
-    if let Err(e) = std::process::Command::new(&exe).args(args).spawn() {
+    if let Err(e) = glint_core::system::launch(&exe, args) {
         notify(
             "Glint could not open the editor",
             &format!("{}: {e}", exe.display()),

@@ -437,9 +437,10 @@ fn do_action(hwnd: HWND, action: Action) {
             }
         }
         Action::Reveal(path) => {
-            let _ = std::process::Command::new("explorer.exe")
-                .arg(format!("/select,{}", path.display()))
-                .spawn();
+            let select = format!("/select,{}", path.display());
+            if let Err(e) = glint_core::system::launch("explorer.exe".as_ref(), &[select]) {
+                crate::log::line(&format!("could not show the file: {e}"));
+            }
             close(hwnd);
         }
         Action::Drag => {

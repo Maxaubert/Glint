@@ -59,7 +59,9 @@ jobs:
           exit 0
 
       - run: cargo test --workspace
-      - run: cargo build --release --workspace
+      - name: Build (plain and UIAccess)
+        shell: pwsh
+        run: pwsh tools/build.ps1
       - name: Package installer
         shell: pwsh
         run: |
