@@ -1,6 +1,9 @@
 # Glint over admin apps (UIAccess): spec and plan
 
-Status: built and merged (2026-12-13). Version: 0.4.0.
+Status: **withdrawn in 0.4.1** (2026-12-13). The UIAccess overlay covered Wind's drawn cursor while zoomed
+(confirmed by an A/B test). UIAccess was not needed: a `RegisterHotKey` registration of Win+Shift+S reaches a
+normal process while Task Manager has the focus (measured with a probe), once Windows has released the
+combination with `DisabledHotkeys`. Below is the 0.4.0 design, kept for the record.
 
 Measured on the installed build: daemon uiAccess=1, High integrity; a child from it has uiAccess=0,
 Medium integrity; `explorer.exe` with a shortcut passes `--background`; idle 2.7 MB private (87 MB after
