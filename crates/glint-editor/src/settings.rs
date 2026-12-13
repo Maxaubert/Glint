@@ -227,7 +227,9 @@ pub fn attach(ui: &EditorWindow, settings_only: bool) {
     }
     s.on_quit_glint(|| {
         // The daemon takes commands from a second glint.exe; Glint has no tray icon to quit from.
-        let _ = system::launch(&paths::sibling_exe("glint.exe"), &["quit".into()]);
+        let _ = std::process::Command::new(paths::sibling_exe("glint.exe"))
+            .arg("quit")
+            .spawn();
     });
     s.on_record_hotkey(|text, ctrl, alt, shift, win| record(&text, ctrl, alt, shift, win).into());
     {

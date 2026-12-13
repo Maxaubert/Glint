@@ -27,9 +27,9 @@ Snip performance (causes, numbers, open items): `C:\Users\Admin\Documents\Claude
 - Overlay is a plain crosshair: no loupe, no guide lines (owner, 2026-11-12).
 - Wind (owner's magnifier) zooms every capture API: `wind.rs` asks Wind for a capture blink (Wind #565).
 - No window capture (owner decision, 2026-11-12).
-- Installed `glint.exe` has UIAccess and runs at High integrity (works over admin apps). Start children with
-  `glint_core::system::launch` (shell), never `Command`, so they stay normal. `CreateProcess` can refuse
-  `glint.exe` itself. The signing certificate subject must stay `Glint Local Signing` (Wind removes its own).
+- No UIAccess (0.4.0 had it, removed 2026-12-13): the UIAccess overlay covered Wind's drawn cursor. Win+ hotkeys
+  are hooked AND registered with `RegisterHotKey`; the registration is what fires over admin apps, and only works
+  when Windows released the combination (`DisabledHotkeys`, set on the owner's PC).
 - WGC uses a WARP (software) D3D device: a GPU device costs 200 to 750 ms per snip. A used capture item
   holds about 64 MB, so drop it and `wgc::prepare` a fresh one. Time it with `--example stages`.
 - The overlay repaints only `damage()` (a test compares it with a full repaint). Anything new it draws
@@ -39,10 +39,9 @@ Snip performance (causes, numbers, open items): `C:\Users\Admin\Documents\Claude
 - Typecheck/lint: `cargo fmt --all --check && cargo clippy --workspace --all-targets -- -D warnings`
 - Unit: `cargo test --workspace`
 - E2E (headless): `cargo build --release && pwsh tools/e2e/run.ps1 -Release`    Run when: crates/glint/**, crates/glint-editor/**, crates/glint-capture/**
-- Build / package: `pwsh tools/build.ps1; makensis /DVERSION=<version> installer\glint.nsi`   Artifact: `Glint-Setup-x64-<version>.exe`
+- Build / package: `cargo build --release; makensis /DVERSION=<version> installer\glint.nsi`   Artifact: `Glint-Setup-x64-<version>.exe`
 - Known failures to tolerate: none
 - Version source: `Cargo.toml` `[workspace.package] version`   Release: release.yml on push to main
-- Install locally after merge: `dist\Glint-Setup-x64-<version>.exe /S`   Confirm version: `(Get-Item "$env:ProgramFiles\Glint\glint.exe").VersionInfo.ProductVersion`
-  Setup needs admin: `Start-Process <setup> /S -Verb RunAs -Wait` (no UAC prompt on the owner's PC).
+- Install locally after merge: `dist\Glint-Setup-x64-<version>.exe /S`   Confirm version: `(Get-Item "$env:LOCALAPPDATA\Programs\Glint\glint.exe").VersionInfo.ProductVersion`
 - Deploy: installer via GitHub Releases
-- Signing: installer unsigned; setup signs `glint.exe` on each PC (`installer/local-sign.ps1`)
+- Signing: unsigned

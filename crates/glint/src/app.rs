@@ -207,23 +207,16 @@ fn register_hotkeys(report: bool) {
         }
         match parse_hotkey(&text) {
             // Windows keeps most Win+ combinations (Win+Shift+S is the Snipping Tool), so those
-            // go through the keyboard hook instead of RegisterHotKey.
-            Ok(hk) if hk.mods & MOD_WIN != 0 => hooked.push((id, hk.mods, hk.vk)),
+            // go through the keyboard hook, which also takes them in any press order. The hook
+            // hears nothing while an app that runs as administrator has the focus, so they are
+            // registered too: that works there when Windows has released the combination
+            // (`DisabledHotkeys`). Elsewhere the hook takes the key first, so it fires once.
+            Ok(hk) if hk.mods & MOD_WIN != 0 => {
+                hooked.push((id, hk.mods, hk.vk));
+                register(hwnd, id, hk.mods, hk.vk);
+            }
             Ok(hk) => {
-                let mut mods = MOD_NOREPEAT.0;
-                for (bit, m) in [
-                    (MOD_ALT, 0x1),
-                    (MOD_CONTROL, 0x2),
-                    (MOD_SHIFT, 0x4),
-                    (MOD_WIN, 0x8),
-                ] {
-                    if hk.mods & bit != 0 {
-                        mods |= m;
-                    }
-                }
-                if unsafe { RegisterHotKey(Some(hwnd), id, HOT_KEY_MODIFIERS(mods), hk.vk) }
-                    .is_err()
-                {
+                if !register(hwnd, id, hk.mods, hk.vk) {
                     failed.push(format!("{text} (in use by another app)"));
                 }
             }
@@ -236,6 +229,22 @@ fn register_hotkeys(report: bool) {
     if !failed.is_empty() && report {
         notify("Glint: some hotkeys do not work", &failed.join(", "));
     }
+}
+
+/// `RegisterHotKey` for a parsed hotkey. False when another program (or Windows) has it.
+fn register(hwnd: HWND, id: i32, hotkey_mods: u32, vk: u32) -> bool {
+    let mut mods = MOD_NOREPEAT.0;
+    for (bit, m) in [
+        (MOD_ALT, 0x1),
+        (MOD_CONTROL, 0x2),
+        (MOD_SHIFT, 0x4),
+        (MOD_WIN, 0x8),
+    ] {
+        if hotkey_mods & bit != 0 {
+            mods |= m;
+        }
+    }
+    unsafe { RegisterHotKey(Some(hwnd), id, HOT_KEY_MODIFIERS(mods), vk) }.is_ok()
 }
 
 fn hotkey_command(id: i32) -> Option<Command> {
@@ -482,7 +491,7 @@ fn test_dir_set() -> bool {
 
 fn spawn_editor(args: &[String]) {
     let exe = paths::sibling_exe("glint-editor.exe");
-    if let Err(e) = glint_core::system::launch(&exe, args) {
+    if let Err(e) = std::process::Command::new(&exe).args(args).spawn() {
         notify(
             "Glint could not open the editor",
             &format!("{}: {e}", exe.display()),
