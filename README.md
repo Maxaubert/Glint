@@ -41,8 +41,14 @@
 ## Install
 
 Download `Glint-Setup-x64-<version>.exe` from the [latest release](https://github.com/Maxaubert/Glint/releases/latest)
-and run it. It installs for your user only (no admin rights) and starts with Windows.
+and run it. It needs admin rights, installs to `C:\Program Files\Glint` and starts with Windows.
 The installer is not signed yet, so SmartScreen may warn on first run.
+
+To work over apps that run as administrator (such as Task Manager), Windows requires a signed program.
+Setup therefore makes a certificate on your PC (`CN=Glint Local Signing`), trusts it, signs `glint.exe`
+with it and deletes the private key. Uninstalling removes the certificate. The editor runs with normal
+rights. Commands such as `glint.exe region` must be started through the shell (Explorer, a shortcut,
+`Start-Process`).
 
 ## Use
 
@@ -80,7 +86,7 @@ repeat = ""                  # optional, for example "Ctrl+Alt+R"
 ## Build from source
 
 ```powershell
-cargo build --release                    # target\release\glint.exe and glint-editor.exe
+pwsh tools/build.ps1                     # release build: glint.exe, glint-ua.exe (installer), glint-editor.exe
 cargo test --workspace                   # unit tests
 pwsh tools/e2e/run.ps1 -Release          # end-to-end, on a hidden desktop
 makensis /DVERSION=0.1.0 installer\glint.nsi   # dist\Glint-Setup-x64-0.1.0.exe
